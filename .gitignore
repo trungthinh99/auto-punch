@@ -1,0 +1,19 @@
+# Private values and secrets (templates are kept)
+.env
+.env.*
+!.env.example
+!.env.test.example
+*.dpapi
+
+# Runtime output: punch times, office coordinates, account
+logs/
+.playwright-mcp/
+
+# Private notes: real account, IP addresses, Wi-Fi name, office coordinates,
+# dashboard screenshots, chat quotes, and code copied from the HR site's bundle.
+# Keep them local unless they are scrubbed first.
+CLAUDE.md
+docs/history.md
+docs/api.md
+docs/images/
+docs/raw/

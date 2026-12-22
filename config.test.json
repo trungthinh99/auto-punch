@@ -1,0 +1,8 @@
+{
+  "_note": "TEST site only. Address and sample account are in .env.test (see .env.test.example).",
+  "envFile": ".env.test",
+  "insecureTls": true,
+  "inWindow": { "minutesBefore": 30 },
+  "outWindow": { "minutesAfter": 180 },
+  "retry": { "attempts": 2, "delaySec": 5 }
+}

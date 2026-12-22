@@ -1,0 +1,6 @@
+{
+  "envFile": ".env",
+  "inWindow": { "minutesBefore": 30 },
+  "outWindow": { "minutesAfter": 180 },
+  "retry": { "attempts": 4, "delaySec": 45 }
+}
