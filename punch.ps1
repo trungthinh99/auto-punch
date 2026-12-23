@@ -12,6 +12,11 @@
   off; the -HalfDay runs cover the lunch break instead: clock in at its end when the
   morning is off, clock out at its start when the afternoon is off.
 
+  -Manual: the person asked for this punch right now (a Telegram command, see
+  telegram-bot.ps1), so the time window, leave by the hour and waiting requests do not
+  block it. Work day, "already punched" and place are still checked, and a clock-out
+  before the end of the day is asked back first, like the web does (-Early = yes).
+
   Place check: when the server does not recognise the office network, this script
   reads the machine's real position from Windows Location (the same source Chrome
   uses) and sends it, exactly like the web. Coordinates are never hard-coded: if the
@@ -28,7 +33,8 @@
   message after every punch, every failure, and every skip that needs the person to
   act (a leave request still waiting, leave by the hour over the punch time). Quiet
   skips (holiday, already punched, the noon runs on a normal day) send nothing, and
-  neither does -DryRun. A Telegram failure is logged and never changes the exit code.
+  neither does -DryRun. -Manual always answers. A Telegram failure is logged and never
+  changes the exit code.
 
 .EXAMPLE
   .\punch.ps1 -Kind OUT -DryRun
@@ -62,10 +68,17 @@ param(
 
   # The lunch-break run for half-day leave (IN at breakEnd, OUT at breakStart).
   # Does nothing unless that half of the day is off.
-  [switch]$HalfDay
+  [switch]$HalfDay,
+
+  # A person asked for this punch now: record the present moment, whatever the plan.
+  [switch]$Manual,
+
+  # With -Manual -Kind OUT: the person confirmed leaving before the end of the day.
+  [switch]$Early
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 if (-not $Config) { $Config = Join-Path $PSScriptRoot 'config.json' }
 
 # ---------------------------------------------------------------- logging
@@ -82,15 +95,19 @@ function Write-Log([string]$Message, [string]$Level = 'INFO') {
 }
 
 # Single exit point: the result line, then the Telegram notice, then the exit code.
-# $Alert marks a skip the person has to act on; ok and fail always notify.
+# $Alert marks a skip the person has to act on; ok, fail and ask always notify, and a
+# person who sent a command always gets an answer.
 function Finish([string]$Outcome, [string]$Message, [bool]$Alert = $false) {
   $level = 'INFO'
   if ($Outcome -eq 'fail') { $level = 'ERROR' }
   Write-Log ('KẾT QUẢ {0}: {1}' -f $Outcome.ToUpper(), $Message) $level
 
-  $notify = $Outcome -eq 'ok' -or $Outcome -eq 'fail' -or $Alert
+  $notify = $Manual -or $Outcome -eq 'ok' -or $Outcome -eq 'fail' -or $Alert
   if ($notify -and -not $DryRun -and $script:Cfg -and $script:Cfg.telegram) {
-    try { Send-Telegram (Format-Notice $Outcome $Message) }
+    $buttons = $null
+    # telegram-bot.ps1 handles these two answers.
+    if ($Outcome -eq 'ask') { $buttons = @(@{ text = 'Chấm ra luôn'; callback_data = 'out-early' }, @{ text = 'Thôi'; callback_data = 'cancel' }) }
+    try { Send-Telegram (Format-Notice $Outcome $Message) $buttons }
     catch { Write-Log "Không gửi được Telegram: $($_.Exception.Message)" 'WARN' }
   }
 
@@ -104,61 +121,7 @@ function Format-Minute($m) {
   return '{0:00}:{1:00}' -f [math]::Floor($m / 60), ($m % 60)
 }
 
-# ---------------------------------------------------------------- config + secrets
-
-function Resolve-ConfigFile([string]$File) {
-  if ([IO.Path]::IsPathRooted($File)) { return $File }
-  return Join-Path $script:ConfigDir $File
-}
-
-# KEY=VALUE lines; blank lines and # comments ignored, optional quotes stripped.
-function Read-EnvFile([string]$File) {
-  $map = @{}
-  foreach ($line in Get-Content -Path $File -Encoding UTF8) {
-    $s = $line.Trim()
-    if (-not $s -or $s.StartsWith('#')) { continue }
-    $i = $s.IndexOf('=')
-    if ($i -lt 1) { continue }
-    $value = $s.Substring($i + 1).Trim()
-    if ($value.Length -ge 2 -and ($value[0] -eq '"' -or $value[0] -eq "'") -and $value[-1] -eq $value[0]) {
-      $value = $value.Substring(1, $value.Length - 2)
-    }
-    $map[$s.Substring(0, $i).Trim()] = $value
-  }
-  return $map
-}
-
-# Private values (site address, account, Telegram chat) live in the env file, which is
-# kept out of git; the JSON config only holds settings that are safe to publish.
-# Values in the env file win over the same keys written in the config.
-function Merge-EnvFile($cfg) {
-  $name = '.env'
-  if ($cfg.envFile) { $name = [string]$cfg.envFile }
-  $file = Resolve-ConfigFile $name
-  if (-not (Test-Path $file)) {
-    if ($cfg.envFile) { throw "Không thấy file $file (config ghi envFile). Chép từ $name.example rồi điền." }
-    return
-  }
-  $e = Read-EnvFile $file
-  $set = { param($key, $prop) if ($e[$key]) { $cfg | Add-Member -NotePropertyName $prop -NotePropertyValue $e[$key] -Force } }
-  & $set 'HR_BASE_URL' 'baseUrl'
-  & $set 'HR_EMAIL' 'email'
-  & $set 'HR_PASSWORD' 'password'
-  & $set 'HR_PASSWORD_FILE' 'passwordFile'
-  if ($e['TELEGRAM_CHAT_ID']) {
-    $tokenFile = 'telegram.dpapi'
-    if ($e['TELEGRAM_TOKEN_FILE']) { $tokenFile = $e['TELEGRAM_TOKEN_FILE'] }
-    $cfg | Add-Member -NotePropertyName telegram -NotePropertyValue ([pscustomobject]@{ chatId = [int64]$e['TELEGRAM_CHAT_ID']; tokenFile = $tokenFile }) -Force
-  }
-}
-
-# DPAPI: only this Windows user on this machine can decrypt it.
-function Read-DpapiFile([string]$File) {
-  $sec = Get-Content -Path $File | ConvertTo-SecureString
-  $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-  try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-  finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-}
+# ---------------------------------------------------------------- password + TLS
 
 function Get-Password($cfg) {
   # Plain passwords are only for the test site's published sample accounts.
@@ -200,7 +163,11 @@ function Format-Notice([string]$Outcome, [string]$Message) {
   switch ($Outcome) {
     'ok' { $title = "✅ Đã chấm $what" }
     'fail' { $title = "❌ Chưa chấm $what được" }
-    default { $title = "⚠️ Không tự chấm $what" }
+    'ask' { $title = '❓ Chưa đến giờ ra về' }
+    default {
+      $title = "⚠️ Không tự chấm $what"
+      if ($Manual) { $title = "⚠️ Không chấm $what" }
+    }
   }
   if ($script:Cfg.label) { $title = "[$($script:Cfg.label)] $title" }
   $vi = [Globalization.CultureInfo]::GetCultureInfo('vi-VN')
@@ -212,52 +179,32 @@ function Format-Notice([string]$Outcome, [string]$Message) {
 
   $lines = @($title, $Message)
   if ($Outcome -eq 'fail') { $lines += 'Script không chấm. Vào web xem và bấm tay nếu cần.' }
-  $lines += ((Get-Date).ToString('dddd dd/MM HH:mm', $vi) + ' · log ' + (Split-Path $LogFile -Leaf))
+  # An answer to a command just sent needs neither the time nor the log.
+  if (-not $Manual -or $Outcome -eq 'fail') {
+    $lines += ((Get-Date).ToString('dddd dd/MM HH:mm', $vi) + ' · log ' + (Split-Path $LogFile -Leaf))
+  }
   return ($lines -join "`n")
 }
 
-function Send-Telegram([string]$Text) {
-  $tg = $script:Cfg.telegram
-  if (-not $tg.chatId -or -not $tg.tokenFile) { throw 'Config "telegram" thiếu chatId hoặc tokenFile.' }
-  $file = Resolve-ConfigFile ([string]$tg.tokenFile)
-  if (-not (Test-Path $file)) { throw "Không thấy $file. Chạy set-telegram.ps1 trước." }
-  $token = Read-DpapiFile $file
-
-  $params = @{
-    Method          = 'Post'
-    Uri             = "https://api.telegram.org/bot$token/sendMessage"
-    Body            = [Text.Encoding]::UTF8.GetBytes((@{ chat_id = $tg.chatId; text = $Text; disable_web_page_preview = $true } | ConvertTo-Json -Compress))
-    ContentType     = 'application/json; charset=utf-8'
-    TimeoutSec      = 15
-    UseBasicParsing = $true
-  }
-  # Errors are logged by their message only: the request URL carries the token.
-  $err = $null
+# $Buttons: one row of @{ text; callback_data }.
+function Send-Telegram([string]$Text, $Buttons) {
+  $token = Read-TelegramToken $script:Cfg
+  $body = @{ chat_id = $script:Cfg.telegram.chatId; text = $Text; disable_web_page_preview = $true }
+  if ($Buttons) { $body.reply_markup = @{ inline_keyboard = @(, @($Buttons)) } }
   for ($i = 1; $i -le 3; $i++) {
     try {
-      [void](Invoke-WebRequest @params)
+      [void](Invoke-Bot $token 'sendMessage' $body 15)
       Write-Log 'Đã báo qua Telegram.'
       return
     }
-    catch [System.Net.WebException] {
-      $err = $_.Exception.Message
-      $r = $_.Exception.Response
-      if ($r) {
-        $status = [int]$r.StatusCode
-        try {
-          $j = (New-Object IO.StreamReader($r.GetResponseStream(), [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json
-          $err = "HTTP $status $($j.description)"
-        }
-        catch { $err = "HTTP $status" }
-        # A wrong token or chat id will not fix itself.
-        if ($status -lt 500 -and $status -ne 429) { break }
-      }
+    catch {
+      # A wrong token or chat id will not fix itself.
+      $status = [int]$_.Exception.Data['status']
+      if ($i -eq 3 -or ($status -gt 0 -and $status -lt 500 -and $status -ne 429)) { throw }
     }
-    if ($i -lt 3) { Start-Sleep -Seconds 10 }
+    Start-Sleep -Seconds 10
   }
-  throw $err
 }
-
 # ---------------------------------------------------------------- HTTP
 
 function Invoke-Api([string]$Method, [string]$Path, $Body, [string]$Token) {
@@ -310,40 +257,6 @@ function Invoke-ApiRetry([string]$Method, [string]$Path, $Body, [string]$Token) 
   return $res
 }
 
-# ---------------------------------------------------------------- location
-
-# Mirrors the web: wait until accuracy <= 70 m, or 8 s after the first fix, and keep
-# the most accurate reading. The web refuses anything coarser than 1000 m.
-function Get-DeviceLocation {
-  Add-Type -AssemblyName System.Device
-  $w = New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::High)
-  try {
-    [void]$w.TryStart($false, [TimeSpan]::FromSeconds(5))
-    $best = $null
-    $firstFix = $null
-    $deadline = (Get-Date).AddSeconds(30)
-    while ((Get-Date) -lt $deadline) {
-      if ($w.Permission -eq [System.Device.Location.GeoPositionPermission]::Denied) {
-        throw 'Windows đang chặn quyền vị trí (Settings → Privacy & security → Location).'
-      }
-      $c = $w.Position.Location
-      if (-not $c.IsUnknown) {
-        if ($null -eq $firstFix) { $firstFix = Get-Date }
-        if ($null -eq $best -or $c.HorizontalAccuracy -lt $best.HorizontalAccuracy) { $best = $c }
-        if ($best.HorizontalAccuracy -le 70) { break }
-        if (((Get-Date) - $firstFix).TotalSeconds -ge 8) { break }
-      }
-      Start-Sleep -Milliseconds 500
-    }
-    if ($null -eq $best) { throw "Không đọc được vị trí từ Windows (trạng thái: $($w.Status))." }
-    return $best
-  }
-  finally {
-    $w.Stop()
-    $w.Dispose()
-  }
-}
-
 # ---------------------------------------------------------------- leave requests
 
 # Requests still waiting for approval: /attendance/today ignores them until a manager
@@ -379,7 +292,36 @@ function Test-Punched($today) {
   return ($null -ne $today.day.out)
 }
 
-# Returns @{ Action = 'punch' | 'skip' | 'fail' | 'wait'; Reason; WaitSec; Alert }.
+# A punch the person asked for (-Manual): it stands for the present moment, so there is
+# no window and no leave to wait for. 'ask' mirrors the web's "not yet time to leave".
+function Get-ManualDecision($t, [bool]$PmOff) {
+  $d = $t.day
+  $r = $t.rules
+  $now = [int]$t.nowMin
+
+  if ($Kind -eq 'IN') {
+    if ($null -ne $d.'in') { return @{ Action = 'skip'; Reason = "Đã chấm vào lúc $(Format-Minute $d.'in')." } }
+    if ($now -ge [int]$r.workEnd) { return @{ Action = 'skip'; Reason = "Đã hết giờ làm ($(Format-Minute $r.workEnd)). Vẫn cần chấm vào thì bấm trên web." } }
+    return @{ Action = 'punch'; Reason = "Chấm theo lệnh, giờ server $(Format-Minute $now)." }
+  }
+
+  if ($null -eq $d.'in') { return @{ Action = 'fail'; Reason = 'Hôm nay chưa có giờ vào, không chấm ra một mình.' } }
+  if ($null -ne $d.out) { return @{ Action = 'skip'; Reason = "Đã chấm ra lúc $(Format-Minute $d.out), không chấm đè. Cần sửa thì bấm lại trên web." } }
+
+  # When the day really ends: the lunch break if the afternoon is off, or the start of
+  # leave by the hour that runs to the end of the day.
+  $end = [int]$r.workEnd
+  if ($PmOff) { $end = [int]$r.breakStart }
+  foreach ($b in @($d.leaveByHour | Where-Object { $_ })) {
+    if ([int]$b.from -lt $end -and [int]$b.to -ge $end) { $end = [int]$b.from }
+  }
+  if ($now -lt $end - [int]$r.graceMinutes -and -not $Early) {
+    return @{ Action = 'ask'; Reason = "Giờ ra về là $(Format-Minute $end), bây giờ mới $(Format-Minute $now). Chấm ra lúc này là ghi về sớm. Vẫn chấm?" }
+  }
+  return @{ Action = 'punch'; Reason = "Chấm theo lệnh, giờ server $(Format-Minute $now)." }
+}
+
+# Returns @{ Action = 'punch' | 'skip' | 'fail' | 'wait' | 'ask'; Reason; WaitSec; Alert }.
 # Alert = a skip the person must act on, so it is sent to Telegram like a failure.
 function Get-Decision($t, $pending) {
   $d = $t.day
@@ -394,10 +336,10 @@ function Get-Decision($t, $pending) {
 
   # The server ignores a request until it is approved, so a punch now could record
   # presence on a day the person asked to be off. Leave that call to the person.
-  if (@($pending).Count) {
+  if (@($pending).Count -and -not $Manual) {
     $list = (@($pending) | ForEach-Object { Format-Request $_ }) -join '; '
     # The start and end runs already tell; the noon runs would only repeat it.
-    return @{ Action = 'skip'; Alert = (-not $HalfDay); Reason = "Có đơn nghỉ đang chờ duyệt phủ hôm nay ($list). Không tự chấm; nếu vẫn đi làm thì bấm tay." }
+    return @{ Action = 'skip'; Alert = (-not $HalfDay); Reason = "Có đơn nghỉ đang chờ duyệt phủ hôm nay ($list). Không tự chấm; nếu vẫn đi làm thì gửi /vao, /ra cho bot hoặc bấm trên web." }
   }
 
   # A half is off only when an approved half-day leave stands behind it (leaveAm /
@@ -406,6 +348,8 @@ function Get-Decision($t, $pending) {
   $amOff = $d.am -eq 'TRIP' -or ($d.am -eq 'LEAVE' -and $d.leaveAm)
   $pmOff = $d.pm -eq 'TRIP' -or ($d.pm -eq 'LEAVE' -and $d.leavePm)
   if ($amOff -and $pmOff) { return @{ Action = 'skip'; Reason = "Nghỉ cả ngày (sáng $($d.am), chiều $($d.pm))." } }
+
+  if ($Manual) { return Get-ManualDecision $t $pmOff }
 
   # The moment this run stands for: the normal start or end of the day, or the lunch
   # break when the other half of the day is off.
@@ -445,10 +389,10 @@ function Get-Decision($t, $pending) {
     $bTo = [int]$b.to
     $span = "$(Format-Minute $bFrom)–$(Format-Minute $bTo)"
     if ($Kind -eq 'IN' -and $bFrom -le $at -and $bTo -gt $at) {
-      return @{ Action = 'skip'; Alert = $true; Reason = "Nghỉ theo giờ $span phủ giờ vào $(Format-Minute $at). Không tự chấm; tới nơi thì bấm tay ""Vào làm""." }
+      return @{ Action = 'skip'; Alert = $true; Reason = "Nghỉ theo giờ $span phủ giờ vào $(Format-Minute $at). Không tự chấm; tới nơi thì gửi /vao cho bot, hoặc bấm ""Vào làm"" trên web." }
     }
     if ($Kind -eq 'OUT' -and $bFrom -lt $at -and $bTo -ge $at) {
-      return @{ Action = 'skip'; Alert = $true; Reason = "Nghỉ theo giờ $span phủ giờ ra $(Format-Minute $at). Không tự chấm; bấm tay ""Ra về"" trước khi đi." }
+      return @{ Action = 'skip'; Alert = $true; Reason = "Nghỉ theo giờ $span phủ giờ ra $(Format-Minute $at). Không tự chấm; trước khi đi thì gửi /ra cho bot, hoặc bấm ""Ra về"" trên web." }
     }
   }
 
@@ -499,6 +443,8 @@ try {
   if ($DryRun) { $mode += ' [dry run]' }
   if ($IgnoreWindow) { $mode += ' [bỏ qua khung giờ]' }
   if ($HalfDay) { $mode += ' [nửa ngày]' }
+  if ($Manual) { $mode += ' [theo lệnh]' }
+  if ($Manual -and $HalfDay) { throw '-Manual không dùng chung với -HalfDay.' }
   Write-Log "Bắt đầu${mode}: $($Cfg.email) @ $BaseUrl"
 
   $password = Get-Password $Cfg

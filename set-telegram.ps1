@@ -11,10 +11,14 @@
   user only, writes TELEGRAM_CHAT_ID / TELEGRAM_TOKEN_FILE into the config's env file
   (.env by default, git-ignored), and sends a test message. Run it again to change the
   bot or the chat.
+
+  The command listener (task AutoPunch-Telegram, telegram-bot.ps1) reads the same bot
+  messages, so it is stopped meanwhile and started again with the new settings.
 #>
 param([string]$Config)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 # Windows PowerShell 5.1 leaves $PSScriptRoot empty inside param defaults.
 if (-not $Config) { $Config = Join-Path $PSScriptRoot 'config.json' }
 $configPath = (Resolve-Path $Config).Path
@@ -26,34 +30,10 @@ if (-not [IO.Path]::IsPathRooted($envPath)) { $envPath = Join-Path $configDir $e
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
-# Errors carry Telegram's description only: the request URL holds the token.
-function Invoke-Bot([string]$Token, [string]$Method, $Body) {
-  $json = '{}'
-  if ($Body) { $json = $Body | ConvertTo-Json -Compress }
-  $params = @{
-    Method          = 'Post'
-    Uri             = "https://api.telegram.org/bot$Token/$Method"
-    Body            = [Text.Encoding]::UTF8.GetBytes($json)
-    ContentType     = 'application/json; charset=utf-8'
-    TimeoutSec      = 60
-    UseBasicParsing = $true
-  }
-  try { return (Invoke-WebRequest @params).Content | ConvertFrom-Json }
-  catch [System.Net.WebException] {
-    $detail = $_.Exception.Message
-    $r = $_.Exception.Response
-    if ($r) {
-      try {
-        $j = (New-Object IO.StreamReader($r.GetResponseStream(), [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json
-        $detail = "$($j.error_code) $($j.description)"
-      }
-      catch { }
-    }
-    throw "Telegram trả lỗi khi gọi ${Method}: $detail"
-  }
-}
-
+$listener = Get-ScheduledTask -TaskName 'AutoPunch-Telegram' -ErrorAction SilentlyContinue
+$failed = $false
 try {
+  if ($listener) { Stop-Listener }
   $sec = Read-Host 'Dán bot token lấy từ @BotFather' -AsSecureString
   $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
   try { $token = ([Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)).Trim() }
@@ -110,5 +90,9 @@ try {
 }
 catch {
   Write-Host "LỖI: $($_.Exception.Message)" -ForegroundColor Red
-  exit 1
+  $failed = $true
 }
+finally {
+  if ($listener -and $listener.State -ne 'Disabled') { $listener | Start-ScheduledTask }
+}
+if ($failed) { exit 1 }
