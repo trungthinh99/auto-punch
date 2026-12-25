@@ -1,6 +1,6 @@
 {
   "envFile": ".env",
-  "inWindow": { "minutesBefore": 30 },
-  "outWindow": { "minutesAfter": 180 },
+  "inWindow": { "minutesBefore": 30, "randomFrom": "07:54", "randomTo": "07:58" },
+  "outWindow": { "minutesAfter": 180, "randomFrom": "18:01", "randomTo": "18:04" },
   "retry": { "attempts": 4, "delaySec": 45 }
 }

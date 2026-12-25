@@ -12,6 +12,9 @@
   off; the -HalfDay runs cover the lunch break instead: clock in at its end when the
   morning is off, clock out at its start when the afternoon is off.
 
+  Random time: with randomFrom / randomTo in the config, the normal runs wait for a
+  random moment of that range, a new one every day. The noon runs and -Manual do not.
+
   -Manual: the person asked for this punch right now (a Telegram command, see
   telegram-bot.ps1), so the time window, leave by the hour and waiting requests do not
   block it. Work day, "already punched" and place are still checked, and a clock-out
@@ -91,7 +94,13 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 function Write-Log([string]$Message, [string]$Level = 'INFO') {
   $line = '{0} [{1}] [{2}] {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Kind, $Message
   Write-Host $line
-  Add-Content -Path $LogFile -Value $line -Encoding UTF8
+  # Another run (a Telegram command during the random wait) may be writing the same file.
+  # Try again for about a second; a log line is never worth losing the punch. Not
+  # Add-Content: when it fails, Windows PowerShell 5.1 keeps the file open.
+  for ($n = 1; $n -le 20; $n++) {
+    try { [IO.File]::AppendAllText($LogFile, "$line`r`n", [Text.Encoding]::UTF8); return }
+    catch { Start-Sleep -Milliseconds (Get-Random -Minimum 20 -Maximum 80) }
+  }
 }
 
 # Single exit point: the result line, then the Telegram notice, then the exit code.
@@ -420,6 +429,26 @@ function Get-Decision($t, $pending) {
   return @{ Action = 'punch'; Reason = "Giờ server $(Format-Minute $now)." }
 }
 
+# Seconds until a random moment of the configured range (inWindow / outWindow:
+# randomFrom–randomTo, "HH:mm", both minutes included, each equally likely). 0 when no
+# range is set or it is already over: a late start punches at once.
+function Get-RandomWait {
+  $w = $script:Cfg.outWindow
+  if ($Kind -eq 'IN') { $w = $script:Cfg.inWindow }
+  if (-not $w.randomFrom -or -not $w.randomTo) { return 0 }
+  $from = [int][TimeSpan]::Parse($w.randomFrom).TotalMinutes
+  $to = [int][TimeSpan]::Parse($w.randomTo).TotalMinutes
+  if ($from -gt $to) { throw "Khoảng giờ ngẫu nhiên $($w.randomFrom)–$($w.randomTo) bị ngược." }
+
+  $now = (Get-Date).TimeOfDay
+  $first = [math]::Max($from, [int][math]::Floor($now.TotalMinutes))
+  if ($first -gt $to) { return 0 }
+  $minute = Get-Random -Minimum $first -Maximum ($to + 1)
+  # Not the end of the minute: reading the location takes about 12 s before the punch.
+  $second = Get-Random -Minimum 5 -Maximum 41
+  return [int][math]::Max(0, [math]::Ceiling($minute * 60 + $second - $now.TotalSeconds))
+}
+
 # ---------------------------------------------------------------- main
 
 try {
@@ -454,6 +483,7 @@ try {
   $token = $login.Json.tokens.accessToken
 
   $pending = $null
+  $picked = $false
   while ($true) {
     $res = Invoke-ApiRetry 'GET' '/attendance/today' $null $token
     if ($res.Status -ne 200) { Finish 'fail' "Không đọc được /attendance/today: $($res.Error)" }
@@ -469,6 +499,20 @@ try {
     if ($null -eq $pending) { $pending = @(Get-PendingLeave $token ([string]$t.today)) }
 
     $decision = Get-Decision $t $pending
+
+    # The start and end runs punch at a random moment, picked once. Then today is read
+    # again: the person may have punched by hand during the wait.
+    if ($decision.Action -eq 'punch' -and -not $picked -and -not $Manual -and -not $HalfDay) {
+      $picked = $true
+      $sec = Get-RandomWait
+      $when = (Get-Date).AddSeconds($sec).ToString('HH:mm:ss')
+      if ($sec -gt 0 -and $DryRun) { Write-Log "Lượt thật sẽ chờ tới giờ ngẫu nhiên, ví dụ $when." }
+      elseif ($sec -gt 0 -and -not $IgnoreWindow) {
+        Write-Log "Giờ chấm ngẫu nhiên hôm nay: $when, đang chờ."
+        Start-Sleep -Seconds $sec
+        continue
+      }
+    }
     if ($decision.Action -ne 'wait') { break }
     Write-Log $decision.Reason
     Start-Sleep -Seconds $decision.WaitSec
